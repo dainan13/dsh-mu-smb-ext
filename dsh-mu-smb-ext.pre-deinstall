@@ -1,0 +1,15 @@
+#!/bin/sh
+# pre-deinstall: stop the units this extension owns.  Samba data (accounts,
+# passdb, vpasswd) is intentionally preserved; post-deinstall removes the
+# runlevel links and lets the platform retire the extension.
+set -eu
+
+say() { echo "dsh-mu-smb-ext: $*"; }
+
+if [ -x /sbin/rc-service ]; then
+	/sbin/rc-service dsh-mu-smb-ui stop >/dev/null 2>&1 || true
+	/sbin/rc-service dsh-mu-smb stop >/dev/null 2>&1 || true
+fi
+
+say "services stopped (data in /var/lib/dsh-mu/smb and /etc/dsh-mu/smb is preserved)"
+exit 0

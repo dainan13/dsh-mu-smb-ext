@@ -1,0 +1,55 @@
+#!/bin/sh
+# post-install: this is a system-level extension (service.kind=system), so the
+# apk owns its units.  Enable both units in the default runlevel, render the
+# initial samba/nss_wrapper state, then start them and let the platform
+# register the extension + import the client plugin.
+set -eu
+
+say() { echo "dsh-mu-smb-ext: $*"; }
+
+# supervise-daemon writes the unit logs below /var/log/dsh-mu; make sure the
+# directory exists even on a minimal image.
+mkdir -p /var/log/dsh-mu /run/dsh-mu/smb
+
+if [ -x /sbin/rc-update ]; then
+	/sbin/rc-update add dsh-mu-smb default || say "could not add dsh-mu-smb to the default runlevel"
+	/sbin/rc-update add dsh-mu-smb-ui default || say "could not add dsh-mu-smb-ui to the default runlevel"
+else
+	say "rc-update is not available; enable dsh-mu-smb and dsh-mu-smb-ui manually"
+fi
+
+# smbd needs smb.conf and the merged nss_wrapper tables to exist before start.
+# sync is idempotent; it restarts smbd when it rewrites files and starts the UI
+# if it is not running yet.
+if [ -x /usr/local/sbin/dsh-mu-smb ]; then
+	/usr/local/sbin/dsh-mu-smb sync >/dev/null 2>&1 || say "initial sync failed; run 'dsh-mu-smb sync' after install"
+fi
+
+if [ -x /sbin/rc-service ]; then
+	/sbin/rc-service dsh-mu-smb start >/dev/null 2>&1 || say "dsh-mu-smb did not start; run 'rc-service dsh-mu-smb status'"
+	/sbin/rc-service dsh-mu-smb-ui start >/dev/null 2>&1 || say "dsh-mu-smb-ui did not start; run 'rc-service dsh-mu-smb-ui status'"
+else
+	say "rc-service is not available; start dsh-mu-smb and dsh-mu-smb-ui manually"
+fi
+
+if [ -x /usr/local/sbin/dsh-muctl ]; then
+	/usr/local/sbin/dsh-muctl ext reload >/dev/null 2>&1 || say "ext reload reported a problem; run 'dsh-muctl doctor'"
+elif command -v dsh-muctl >/dev/null 2>&1; then
+	dsh-muctl ext reload >/dev/null 2>&1 || say "ext reload reported a problem; run 'dsh-muctl doctor'"
+else
+	say "dsh-muctl is not installed yet; run 'dsh-muctl ext reload' after installing dsh-mu"
+fi
+
+cat <<'TXT'
+
+  SMB 扩展已安装。下一步：
+
+    1) dsh-mu-smb status                 # smbd / UI / 已开通账号数
+    2) dsh-mu-smb list                   # 账号与 Samba passdb 一致性
+    3) dsh-muctl ext status smb          # 平台侧注册与观测
+    4) 后台「SMB 共享」页（/ext/smb/）添加共享、重置或停用账号
+
+  smbd 监听 445，SMB 会话以 uid=0 读写用户自己的工作区；只应安装可信来源的扩展包。
+
+TXT
+exit 0

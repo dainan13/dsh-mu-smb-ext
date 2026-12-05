@@ -1,0 +1,28 @@
+#!/bin/sh
+# post-deinstall: the package files are gone; remove the runlevel links and
+# runtime leftovers, then ask the platform to retire the extension.  Account
+# data and smb.conf are left in place so reinstalling keeps existing users.
+set -eu
+
+say() { echo "dsh-mu-smb-ext: $*"; }
+
+for unit in dsh-mu-smb dsh-mu-smb-ui; do
+	if [ -x /sbin/rc-update ]; then
+		/sbin/rc-update del "$unit" default >/dev/null 2>&1 || true
+	fi
+	# rc-update can leave dangling links when the init script is already gone.
+	rm -f /etc/runlevels/*/"$unit"
+done
+
+rm -f /run/dsh-mu-smb.pid /run/dsh-mu-smb-ui.pid
+rm -f /run/dsh-mu/smb/ui.sock
+rmdir /run/dsh-mu/smb 2>/dev/null || true
+
+if [ -x /usr/local/sbin/dsh-muctl ]; then
+	/usr/local/sbin/dsh-muctl ext reload >/dev/null 2>&1 || say "ext reload reported a problem"
+elif command -v dsh-muctl >/dev/null 2>&1; then
+	dsh-muctl ext reload >/dev/null 2>&1 || say "ext reload reported a problem"
+fi
+
+say "units removed; SMB account data was preserved"
+exit 0

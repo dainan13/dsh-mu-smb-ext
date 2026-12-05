@@ -1,0 +1,13 @@
+#!/sbin/openrc-run
+description="dsh-mu SMB admin UI (unix socket, proxied by the platform gateway)"
+command="/usr/local/sbin/dsh-mu-smbd"
+supervisor="supervise-daemon"
+respawn_delay_seconds=10
+respawn_max=0
+pidfile="/run/dsh-mu-smb-ui.pid"
+output_log="/var/log/dsh-mu/smb-ui.out.log"
+error_log="/var/log/dsh-mu/smb-ui.err.log"
+depend() {
+    need net
+    after dsh-mu-smb
+}

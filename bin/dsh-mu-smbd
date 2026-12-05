@@ -1,0 +1,384 @@
+#!/usr/bin/env python3
+"""dsh-mu SMB 扩展的界面服务（unix socket，由平台网关代理）
+
+端点（全部同源，身份来自网关注入的请求头）：
+  GET  /            → 配置页（共享列表 + 账号状态；管理员可重置/停用）
+  GET  /api/status  → 当前用户状态
+  POST /api/enable  → 开通 / 改密码 {password}
+  POST /api/disable → 停用
+  GET  /api/users   → 管理员：全部账号
+  POST /api/admin   → 管理员：{action:"reset"|"disable", user, password}
+"""
+from __future__ import annotations
+
+import contextlib
+import json
+import os
+import socketserver
+import subprocess
+import sys
+from http.server import BaseHTTPRequestHandler
+from urllib.parse import urlparse
+
+SOCK = "/run/dsh-mu/smb/ui.sock"
+CLI = "/usr/local/sbin/dsh-mu-smb"
+INSTANCES = "/var/lib/dsh-mu/instances"
+
+
+def run(cmd, input=None):
+    return subprocess.run(cmd, capture_output=True, text=True, input=input)
+
+
+def state_dir():
+    return "/var/lib/dsh-mu/smb"
+
+
+def accounts() -> dict:
+    try:
+        with open(f"{state_dir()}/accounts.json", encoding="utf-8") as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return {}
+
+
+def smb_cli(args):
+    res = run([CLI] + args)
+    return res.returncode == 0, (res.stdout or res.stderr or "").strip()
+
+
+def instance_jail_mounts(inst: str):
+    """实例的额外挂载表：host → jail（来自 /etc/dsh-mu/instances/<inst>.conf 的 EXTRA_MOUNTS）"""
+    conf = f"/etc/dsh-mu/instances/{inst}.conf"
+    out = []
+    try:
+        for line in open(conf, encoding="utf-8", errors="replace"):
+            if not line.startswith("EXTRA_MOUNTS="):
+                continue
+            raw = line.split("=", 1)[1].strip().strip('"').strip("'")
+            for item in raw.split(","):
+                parts = item.split(":")
+                if len(parts) >= 2 and parts[0].startswith("/") and parts[1].startswith("/"):
+                    out.append((parts[0].rstrip("/"), parts[1].rstrip("/")))
+    except OSError:
+        return []
+    return out
+
+
+def jail_path_of(host: str, inst: str):
+    """把宿主路径换成 jail 内路径；没挂进 jail 返回 None"""
+    h = str(host or "").rstrip("/")
+    best = None
+    for m_host, m_jail in instance_jail_mounts(inst):
+        if h == m_host or h.startswith(m_host + "/"):
+            if not best or len(m_host) > len(best[0]):
+                best = (m_host, m_jail)
+    if not best:
+        return None
+    rel = h[len(best[0]):].lstrip("/")
+    return best[1] + ("/" + rel if rel else "")
+
+
+def user_of(headers) -> tuple[str, str]:
+    return (headers.get("X-DSH-MU-Principal") or "", headers.get("X-DSH-MU-Role") or "user")
+
+
+PAGE = """<!doctype html><html lang="zh-CN" data-theme="light"><head><meta charset="utf-8">
+<title>SMB 共享</title>
+<style>
+ :root{
+   --bg:#ffffff; --fg:#1f2328; --muted:#656d76; --line:#e6e8eb; --soft:#f6f8fa;
+   --accent:#3b82f6; --accent-fg:#ffffff;
+ }
+ html[data-theme="dark"]{
+   --bg:#171a21; --fg:#e6e8eb; --muted:#8b949e; --line:#262b36; --soft:#1b2029;
+   --accent:#3b82f6; --accent-fg:#ffffff;
+ }
+ html,body{margin:0;background:var(--bg);color:var(--fg)}
+ body{font:14px/1.7 system-ui,-apple-system,"Segoe UI",Roboto,"Noto Sans SC",sans-serif;padding:20px 24px}
+ h1{font-size:16px;font-weight:600;margin:0 0 4px}
+ .sub{color:var(--muted);font-size:12.5px;margin-bottom:16px}
+ .panel{border:1px solid var(--line);border-radius:10px;background:var(--soft);padding:14px 16px;margin-bottom:14px;max-width:900px}
+ .ptitle{font-size:12.5px;color:var(--muted);margin-bottom:10px}
+ .row{display:flex;gap:12px;align-items:center;margin-bottom:8px}
+ .k{width:76px;flex:none;color:var(--muted);font-size:13px}
+ code{font-family:ui-monospace,Menlo,monospace;font-size:12.5px;word-break:break-all}
+ table{border-collapse:collapse;width:100%;max-width:900px;font-size:13px}
+ th,td{text-align:left;padding:8px 10px;border-bottom:1px solid var(--line)}
+ th{color:var(--muted);font-weight:500;font-size:12.5px}
+ input{padding:7px 10px;border-radius:8px;border:1px solid var(--line);background:transparent;color:var(--fg);font-size:13px}
+ button{padding:7px 13px;border-radius:8px;border:1px solid var(--line);background:transparent;
+        color:var(--fg);cursor:pointer;font-size:13px}
+ button.primary{background:var(--accent);border-color:var(--accent);color:var(--accent-fg)}
+ .msg{margin-top:8px;font-size:12.5px;color:var(--muted)}
+</style></head><body>
+<h1>SMB 共享</h1>
+<div class="sub">用 Windows 资源管理器打开 <code id="addr">\\&lt;host&gt;\workspace</code>（无需安装客户端）</div>
+<div id="me"></div>
+<div class="msg" id="msg"></div>
+<script>
+try {
+  if (window.parent && window.parent !== window) {
+    let tries = 0;
+    const ping = () => {
+      tries += 1;
+      try { window.parent.postMessage({ type: 'dshmu:ready', kit: 1 }, '*'); } catch (e) {}
+      if (tries < 10) setTimeout(ping, 1000);
+    };
+    ping();
+    window.addEventListener('message', (e) => {
+      const m = e.data || {};
+      if (m.type === 'dshmu:init') {
+        const th = m.theme === 'dark' ? 'dark' : (m.theme === 'light' ? 'light'
+          : (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'));
+        document.documentElement.dataset.theme = th;
+      }
+    });
+  }
+} catch (e) {}
+const $ = (id) => document.getElementById(id);
+let enabled = false;
+async function load() {
+  if (window.__SMB_ROLE === 'admin') { await loadAdmin(); return; }
+  const d = await (await fetch('u/status')).json();
+  enabled = !!d.enabled;
+  $('addr').textContent = d.workspace_url || '';
+  $('me').innerHTML = ''
+    + '<div class="panel"><div class="ptitle">共享</div>'
+    + '<div class="row"><span class="k">工作区</span><code>' + (d.workspace_url || '') + '</code></div>'
+    + '<div class="row"><span class="k">家目录</span><code>' + (d.home_url || '') + '</code></div></div>'
+    + '<div class="panel"><div class="ptitle">状态</div>'
+    + '<div class="row"><span class="k">当前状态</span><span style="flex:1">' + (enabled ? '已开通' : '未开通') + '</span>'
+    + (enabled ? '<button onclick="disable()">停用账号</button>' : '') + '</div></div>'
+    + '<div class="panel"><div class="ptitle">' + (enabled ? '设置密码' : '开通并设置密码') + '</div>'
+    + '<div class="row"><span class="k">密码</span><input id="p1" type="password" placeholder="至少 6 位"></div>'
+    + '<div class="row"><span class="k">确认</span><input id="p2" type="password" placeholder="再输一次"></div>'
+    + '<div class="row"><span class="k"></span><button class="primary" onclick="save()">'
+    + (enabled ? '更新密码' : '开通 SMB 共享') + '</button></div></div>';
+}
+async function loadAdmin() {
+  const d = await (await fetch('users')).json();
+  const rows = (d.users || []).map((u) =>
+    '<tr><td>' + u.user + '</td><td>' + (u.enabled ? '已开通' : '未开通') + '</td><td>'
+    + (u.password_set_at ? new Date(u.password_set_at * 1000).toLocaleString() : '—') + '</td><td>'
+    + '<button data-act="reset" data-user="' + u.user + '">重置密码</button> '
+    + '<button data-act="disable" data-user="' + u.user + '">停用</button></td></tr>').join('');
+  $('me').innerHTML = '<div class="panel" style="padding:0;background:transparent;border:0">'
+    + '<div class="ptitle">管理员视图：所有平台用户的 SMB 账号</div>'
+    + '<table><thead><tr><th>用户</th><th>状态</th><th>密码设置</th><th style="width:180px">操作</th></tr></thead>'
+    + '<tbody>' + (rows || '<tr><td colspan="4" style="color:var(--muted)">还没有账号</td></tr>') + '</tbody></table></div>'
+    + '<div class="panel"><div class="ptitle">共享目录</div><div id="sharesList"></div>'
+    + '<div class="row" style="margin-top:10px"><span class="k">名称</span><input id="shName" placeholder="如 proj">'
+    + '<span class="k" style="width:44px">路径</span><input id="shPath" placeholder="/srv/proj" style="flex:1">'
+    + '<button class="primary" onclick="addShare()">添加</button></div>'
+    + '<div class="msg">自定义共享为只读；内置的 home / workspace 不可删。</div></div>';
+  await loadShares();
+  document.querySelectorAll('[data-act]').forEach((b) => {
+    b.onclick = () => adminAct(b.dataset.act, b.dataset.user);
+  });
+}
+async function save() {
+  const a = $('p1').value, b = $('p2').value;
+  if (a.length < 6) return setMsg('密码至少 6 位');
+  if (a !== b) return setMsg('两次输入不一致');
+  const r = await fetch(enabled ? 'u/passwd' : 'u/enable', {
+    method: 'POST', headers: {'content-type': 'application/json'},
+    body: JSON.stringify({password: a})});
+  const d = await r.json();
+  setMsg(d.message || d.error || (r.ok ? '已保存' : '失败'));
+  if (r.ok) load();
+}
+async function disable() {
+  const r = await fetch('u/disable', {method: 'POST'});
+  const d = await r.json();
+  setMsg(d.message || d.error || '已停用');
+  load();
+}
+async function adminAct(action, user) {
+  let password = '';
+  if (action === 'reset') {
+    password = window.prompt('给 ' + user + ' 设置新的 SMB 密码（至少 6 位）', '');
+    if (!password) return;
+  }
+  const r = await fetch('admin', { method: 'POST', headers: {'content-type': 'application/json'},
+    body: JSON.stringify({ action, user, password }) });
+  const d = await r.json();
+  setMsg(d.message || d.error || (r.ok ? '已保存' : '失败'));
+  loadAdmin();
+}
+async function loadShares() {
+  const d = await (await fetch('shares')).json();
+  const list = (d.shares || []).map((s) =>
+    '<div class="row"><span class="k">' + s.name + '</span><code style="flex:1">' + s.path + '</code>'
+    + (s.builtin ? '<span style="color:var(--muted);font-size:12px">内置</span>'
+                 : '<button data-del="' + s.name + '">移除</button>') + '</div>').join('');
+  const box = document.getElementById('sharesList');
+  if (box) box.innerHTML = list || '<div style="color:var(--muted)">（无）</div>';
+  document.querySelectorAll('[data-del]').forEach((b) => { b.onclick = () => removeShare(b.dataset.del); });
+}
+async function addShare() {
+  const name = document.getElementById('shName').value.trim();
+  const path = document.getElementById('shPath').value.trim();
+  if (!name || !path) return setMsg('共享名与路径都要填');
+  const r = await fetch('shares', { method: 'POST', headers: {'content-type': 'application/json'},
+    body: JSON.stringify({ action: 'add', name, path }) });
+  const d = await r.json();
+  setMsg(d.message || d.error || (r.ok ? '已添加' : '失败'));
+  loadShares();
+}
+async function removeShare(name) {
+  const r = await fetch('shares', { method: 'POST', headers: {'content-type': 'application/json'},
+    body: JSON.stringify({ action: 'remove', name }) });
+  const d = await r.json();
+  setMsg(d.message || d.error || (r.ok ? '已移除' : '失败'));
+  loadShares();
+}
+function setMsg(t) { $('msg').textContent = t; }
+load();
+</script></body></html>
+"""
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "dsh-mu-smb-ui"
+
+    def log_message(self, fmt, *args):  # 静默：日志由 openrc 收集
+        return
+
+    def _send(self, code: int, body, ctype="application/json; charset=utf-8"):
+        if isinstance(body, (dict, list)):
+            body = json.dumps(body, ensure_ascii=False).encode()
+        elif isinstance(body, str):
+            body = body.encode()
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _body(self) -> dict:
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+            return json.loads(self.rfile.read(n) or b"{}")
+        except (ValueError, OSError):
+            return {}
+
+    def _ep(self) -> str:
+        """把 /api/status、/status、/ext/smb/api/status 都归一成 /api/status"""
+        path = urlparse(self.path).path.rstrip("/") or "/"
+        if "/u/" in path:
+            path = "/api/" + path.rsplit("/u/", 1)[1]
+        for name in ("status", "users", "shares"):
+            if path == f"/api/{name}" or path == f"/{name}" or path.endswith(f"/api/{name}"):
+                return f"/api/{name}"
+        return path
+
+    def do_GET(self):
+        path = self._ep()
+        user, role = user_of(self.headers)
+        if path == "/":
+            page = PAGE.replace("<script>", f"<script>window.__SMB_ROLE = {role!r};"
+                                            f"window.__SMB_USER = {user!r};", 1)
+            return self._send(200, page, "text/html; charset=utf-8")
+        if path == "/api/status":
+            rows = accounts()
+            row = rows.get(user) or {}
+            host = self.headers.get("X-Forwarded-Host") or self.headers.get("Host") or "dsh-mu"
+            return self._send(200, {"user": user, "role": role,
+                                    "enabled": bool(row.get("enabled")),
+                                    "workspace_url": f"\\\\{host}\\workspace",
+                                    "home_url": f"\\\\{host}\\home"})
+        if path == "/api/shares":
+            rows = accounts()
+            extra = (rows.get("__shares__") or {})
+            inst = user or ""
+            def item(name, host, jail, builtin):
+                return {"name": name, "path": host, "host_path": host,
+                        "exists": os.path.isdir(host), "jail_path": jail,
+                        "builtin": builtin}
+            # jail 内挂载点：home=/home/dsh，workspace=/home/dsh/workspace
+            out = [item("workspace", f"{INSTANCES}/{inst}/workspace", "/home/dsh/workspace", True),
+                   item("home", f"{INSTANCES}/{inst}/home", "/home/dsh", True)]
+            for k, v in sorted(extra.items()):
+                # 自定义共享：按实例的 EXTRA_MOUNTS 判断是否挂进 jail（挂到哪）
+                out.append(item(k, v, jail_path_of(v, inst), False))
+            return self._send(200, {"shares": out})
+        if path == "/api/users":
+            if role != "admin":
+                return self._send(403, {"error": "需要管理员"})
+            rows = accounts()
+            out = [{"user": k, "enabled": bool((v or {}).get("enabled")),
+                    "password_set_at": (v or {}).get("password_set_at")}
+                   for k, v in sorted(rows.items()) if not k.startswith("__")]
+            return self._send(200, {"users": out})
+        return self._send(404, {"error": "not found"})
+
+    def do_POST(self):
+        path = self._ep()
+        user, role = user_of(self.headers)
+        body = self._body()
+        if path in ("/api/enable", "/api/passwd"):
+            pw = str(body.get("password") or "")
+            if len(pw) < 6:
+                return self._send(400, {"error": "密码至少 6 位"})
+            ok, msg = smb_cli(["passwd" if path == "/api/passwd" else "enable", user,
+                               "--password", pw])
+            return self._send(200 if ok else 500, {"message" if ok else "error": msg})
+        if path == "/api/disable":
+            ok, msg = smb_cli(["disable", user])
+            return self._send(200 if ok else 500, {"message" if ok else "error": msg})
+        if path == "/api/shares":
+            if role != "admin":
+                return self._send(403, {"error": "需要管理员"})
+            act = str(body.get("action") or "")
+            name = str(body.get("name") or "").strip()
+            dirpath = str(body.get("path") or "").strip()
+            if act == "add":
+                if not name or not dirpath:
+                    return self._send(400, {"error": "共享名与路径都要填"})
+                ok, msg = smb_cli(["share", "add", "--share", name, "--path", dirpath])
+            elif act == "remove":
+                ok, msg = smb_cli(["share", "remove", "--share", name])
+            else:
+                return self._send(400, {"error": f"unknown action: {act}"})
+            return self._send(200 if ok else 500, {"message" if ok else "error": msg})
+        if path == "/api/admin":
+            if role != "admin":
+                return self._send(403, {"error": "需要管理员"})
+            act = str(body.get("action") or "")
+            target = str(body.get("user") or "")
+            if act == "reset":
+                pw = str(body.get("password") or "")
+                if len(pw) < 6:
+                    return self._send(400, {"error": "密码至少 6 位"})
+                ok, msg = smb_cli(["passwd", target, "--password", pw])
+            elif act == "disable":
+                ok, msg = smb_cli(["disable", target])
+            else:
+                return self._send(400, {"error": f"unknown action: {act}"})
+            return self._send(200 if ok else 500, {"message" if ok else "error": msg})
+        return self._send(404, {"error": "not found"})
+
+
+class UnixHTTPServer(socketserver.ThreadingUnixStreamServer):
+    daemon_threads = True
+    allow_reuse_address = True
+    address_family = 1  # AF_UNIX
+
+
+def main() -> int:
+    os.makedirs(os.path.dirname(SOCK), exist_ok=True)
+    with contextlib.suppress(OSError):
+        os.unlink(SOCK)
+    srv = UnixHTTPServer(SOCK, Handler)
+    os.chmod(SOCK, 0o660)
+    try:
+        srv.serve_forever()
+    finally:
+        with contextlib.suppress(OSError):
+            os.unlink(SOCK)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

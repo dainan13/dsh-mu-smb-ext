@@ -1,0 +1,35 @@
+{
+  "name": "smb",
+  "version": "0.1.41",
+  "summary": "SMB 共享（系统级服务，扩展自带管理）",
+  "description": "把每个平台用户的实例工作区以 SMB 共享出去。samba 由本扩展的 apk 安装到系统层，smbd 由本扩展的 openrc 单元守护；平台只提供站点入口与观测，不参与账号/配置管理。",
+  "service": {
+    "kind": "system",
+    "unit": "dsh-mu-smb"
+  },
+  "admin": {
+    "url": "/ext/smb/",
+    "socket": "/run/dsh-mu/smb/ui.sock",
+    "ui": {
+      "chrome": "host",
+      "kit": 1
+    },
+    "nav": {
+      "label": "SMB 共享",
+      "icon": "box"
+    },
+    "pages": [
+      {
+        "id": "main",
+        "label": "共享与账号"
+      }
+    ],
+    "user_api": true
+  },
+  "plugin": {
+    "dir": "plugin"
+  },
+  "risk": "high",
+  "risk_note": "安装本扩展会在系统层安装 root 权限的 smbd 服务并监听 445；只应安装可信来源的扩展包。",
+  "user_api": true
+}

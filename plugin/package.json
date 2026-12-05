@@ -1,0 +1,16 @@
+{
+  "name": "@dsh-mu/dsh-client-smb",
+  "version": "0.4.25",
+  "description": "dsh-mu SMB: open/change password for your own SMB share (provided by the smb extension)",
+  "type": "module",
+  "main": "lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./client": "./lib/client.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "dsh": { "bundle": { "patch": "./cordis.patch.yml" },
+           "client": { "inject": [], "platform": "web" } },
+  "license": "MIT"
+}

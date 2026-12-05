@@ -1,0 +1,16 @@
+# 构建产物（不入库，发布时作为 Release 资产）
+dist/
+stage/
+*.apk
+release/
+**/bundles/*.tgz
+
+# 插件依赖与本地打包残留
+plugin/node_modules/
+plugin/**/*.tgz
+node_modules/
+
+# 语言缓存
+__pycache__/
+*.pyc
+.pytest_cache/
