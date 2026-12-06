@@ -16,7 +16,7 @@
 # dependencies: this extension runs smbd outside a jail.
 
 pkgname=dsh-mu-smb-ext
-pkgver=0.1.41
+pkgver=0.1.42
 pkgrel=0
 pkgdesc="dsh-mu SMB extension: system-level samba shares with nss_wrapper accounts and a managed DSH plugin"
 url="https://github.com/dsh-mu/dsh-mu-smb-ext"
