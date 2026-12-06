@@ -1,5 +1,15 @@
 # 变更记录
 
+## 0.1.42
+
+- 扩展包改为标准 `APKBUILD` + `apk mkpkg` 构建：apk 内含管理 CLI/UI、
+  `dsh-mu-smb` 与 `dsh-mu-smb-ui` 两个 OpenRC 单元、manifest 和客户端插件。
+- 安装时两个单元加入 default runlevel 并启动；卸载时停用、移除 runlevel
+  链接并清理 pid/socket，账号数据保留。
+- 版本纪律收紧：`manifest.version` 必须等于 `APKBUILD.pkgver`；插件包按
+  插件版本命名（`dsh-client-smb-0.4.25.tgz`），与扩展版本独立。
+- 客户端插件保持 0.4.25，无行为变化。
+
 ## 0.1.41
 
 - 复制 SMB 路径改为在点击手势内同步执行，不再先等状态请求再写剪贴板，
