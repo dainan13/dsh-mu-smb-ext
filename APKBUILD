@@ -2,7 +2,7 @@
 #
 # This packages the prebuilt extension tree in this repository:
 #
-#   bin/              management CLI + unix-socket UI server
+#   bin/              management CLI, unix-socket UI server and shared path/mount helpers
 #   etc/              OpenRC units and the smbd launcher
 #   manifest.json     platform contract (the only extension version source)
 #   plugin/           managed DSH client plugin
@@ -55,6 +55,7 @@ package() {
 
 	install -Dm755 "$startdir/bin/dsh-mu-smb" "$pkgdir/usr/local/sbin/dsh-mu-smb"
 	install -Dm755 "$startdir/bin/dsh-mu-smbd" "$pkgdir/usr/local/sbin/dsh-mu-smbd"
+	install -Dm644 "$startdir/bin/smb_common.py" "$pkgdir/usr/local/lib/dsh-mu/smb_common.py"
 	install -Dm755 "$startdir/etc/smbd-run.sh" "$pkgdir/usr/local/lib/dsh-mu/smbd-run.sh"
 	install -Dm755 "$startdir/etc/dsh-mu-smb.initd" "$pkgdir/etc/init.d/dsh-mu-smb"
 	install -Dm755 "$startdir/etc/dsh-mu-smb-ui.initd" "$pkgdir/etc/init.d/dsh-mu-smb-ui"

@@ -1,5 +1,18 @@
 # 变更记录
 
+## 0.1.43
+
+- 适配实例自定义 home/workspace 宿主路径：以
+  `state.json` 的 `home_host` / `workspace_host` 为准，缺失时回退
+  `/etc/dsh-mu/instances/<name>.conf` 的 `INSTANCE_HOME` / `INSTANCE_WORK`，
+  兼容旧默认路径。
+- `[home]` / `[workspace]` 改为按用户建立视图 bind mount 后再交给 Samba：
+  不再依赖平台兼容符号链接，Samba 保持 `follow symlinks = no`、`wide links = no`；
+  `[home]` 里的 `workspace` 也绑定真实工作区。
+- 实例路径变化或重绑前清理旧 mount；`smbd` 启动前自动重建视图；
+  缺失 conf 或真实路径不存在时 `status` / `sync` / API 给出明确状态，不再误报成功。
+- 管理页和 API 返回实例真实路径、挂载状态；`status` / `sync` / `prepare` 输出可诊断信息。
+
 ## 0.1.42
 
 - 扩展包改为标准 `APKBUILD` + `apk mkpkg` 构建：apk 内含管理 CLI/UI、

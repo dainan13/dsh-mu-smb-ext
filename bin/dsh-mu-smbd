@@ -20,9 +20,15 @@ import sys
 from http.server import BaseHTTPRequestHandler
 from urllib.parse import urlparse
 
+_HERE = os.path.dirname(os.path.abspath(__file__))
+for _candidate in (_HERE, os.path.join(_HERE, "..", "lib", "dsh-mu"), "/usr/local/lib/dsh-mu"):
+    if os.path.isdir(_candidate) and _candidate not in sys.path:
+        sys.path.insert(0, _candidate)
+
+import smb_common as smb  # noqa: E402
+
 SOCK = "/run/dsh-mu/smb/ui.sock"
 CLI = "/usr/local/sbin/dsh-mu-smb"
-INSTANCES = "/var/lib/dsh-mu/instances"
 
 
 def run(cmd, input=None):
@@ -30,15 +36,11 @@ def run(cmd, input=None):
 
 
 def state_dir():
-    return "/var/lib/dsh-mu/smb"
+    return smb.SMB_DIR
 
 
 def accounts() -> dict:
-    try:
-        with open(f"{state_dir()}/accounts.json", encoding="utf-8") as fh:
-            return json.load(fh)
-    except (OSError, ValueError):
-        return {}
+    return smb.load_accounts()
 
 
 def smb_cli(args):
@@ -48,7 +50,7 @@ def smb_cli(args):
 
 def instance_jail_mounts(inst: str):
     """实例的额外挂载表：host → jail（来自 /etc/dsh-mu/instances/<inst>.conf 的 EXTRA_MOUNTS）"""
-    conf = f"/etc/dsh-mu/instances/{inst}.conf"
+    conf = os.path.join(smb.INSTANCE_CONF_DIR, f"{inst}.conf")
     out = []
     try:
         for line in open(conf, encoding="utf-8", errors="replace"):
@@ -160,12 +162,13 @@ async function loadAdmin() {
   const rows = (d.users || []).map((u) =>
     '<tr><td>' + u.user + '</td><td>' + (u.enabled ? '已开通' : '未开通') + '</td><td>'
     + (u.password_set_at ? new Date(u.password_set_at * 1000).toLocaleString() : '—') + '</td><td>'
+    + (u.paths_ok ? '正常' : (u.instance_status || '异常')) + '</td><td>'
     + '<button data-act="reset" data-user="' + u.user + '">重置密码</button> '
     + '<button data-act="disable" data-user="' + u.user + '">停用</button></td></tr>').join('');
   $('me').innerHTML = '<div class="panel" style="padding:0;background:transparent;border:0">'
     + '<div class="ptitle">管理员视图：所有平台用户的 SMB 账号</div>'
-    + '<table><thead><tr><th>用户</th><th>状态</th><th>密码设置</th><th style="width:180px">操作</th></tr></thead>'
-    + '<tbody>' + (rows || '<tr><td colspan="4" style="color:var(--muted)">还没有账号</td></tr>') + '</tbody></table></div>'
+    + '<table><thead><tr><th>用户</th><th>状态</th><th>密码设置</th><th>实例路径</th><th style="width:180px">操作</th></tr></thead>'
+    + '<tbody>' + (rows || '<tr><td colspan="5" style="color:var(--muted)">还没有账号</td></tr>') + '</tbody></table></div>'
     + '<div class="panel"><div class="ptitle">共享目录</div><div id="sharesList"></div>'
     + '<div class="row" style="margin-top:10px"><span class="k">名称</span><input id="shName" placeholder="如 proj">'
     + '<span class="k" style="width:44px">路径</span><input id="shPath" placeholder="/srv/proj" style="flex:1">'
@@ -283,33 +286,62 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/status":
             rows = accounts()
             row = rows.get(user) or {}
+            inst = smb.resolve_instance(user)
+            mounts = smb.view_mount_status(smb.DEFAULT_LAYOUT, inst)
             host = self.headers.get("X-Forwarded-Host") or self.headers.get("Host") or "dsh-mu"
             return self._send(200, {"user": user, "role": role,
                                     "enabled": bool(row.get("enabled")),
+                                    "ready": bool(inst.ok and all(mounts.values())),
+                                    "instance_status": inst.status,
+                                    "instance_detail": inst.detail,
+                                    "home_host": inst.home,
+                                    "workspace_host": inst.workspace,
+                                    "home_exists": inst.home_exists,
+                                    "workspace_exists": inst.workspace_exists,
+                                    "home_source": inst.home_source,
+                                    "workspace_source": inst.workspace_source,
+                                    "view_mounts": mounts,
                                     "workspace_url": f"\\\\{host}\\workspace",
                                     "home_url": f"\\\\{host}\\home"})
         if path == "/api/shares":
             rows = accounts()
             extra = (rows.get("__shares__") or {})
             inst = user or ""
-            def item(name, host, jail, builtin):
+            resolved = smb.resolve_instance(inst)
+
+            def item(name, host, jail, builtin, state="ok"):
                 return {"name": name, "path": host, "host_path": host,
                         "exists": os.path.isdir(host), "jail_path": jail,
-                        "builtin": builtin}
+                        "builtin": builtin, "status": state}
+
             # jail 内挂载点：home=/home/dsh，workspace=/home/dsh/workspace
-            out = [item("workspace", f"{INSTANCES}/{inst}/workspace", "/home/dsh/workspace", True),
-                   item("home", f"{INSTANCES}/{inst}/home", "/home/dsh", True)]
+            out = [item("workspace", resolved.workspace, "/home/dsh/workspace", True,
+                        resolved.status),
+                   item("home", resolved.home, "/home/dsh", True,
+                        resolved.status)]
             for k, v in sorted(extra.items()):
                 # 自定义共享：按实例的 EXTRA_MOUNTS 判断是否挂进 jail（挂到哪）
-                out.append(item(k, v, jail_path_of(v, inst), False))
+                out.append(item(k, v, jail_path_of(v, inst), False,
+                                "ok" if os.path.isdir(v) else "missing-path"))
             return self._send(200, {"shares": out})
         if path == "/api/users":
             if role != "admin":
                 return self._send(403, {"error": "需要管理员"})
             rows = accounts()
-            out = [{"user": k, "enabled": bool((v or {}).get("enabled")),
-                    "password_set_at": (v or {}).get("password_set_at")}
-                   for k, v in sorted(rows.items()) if not k.startswith("__")]
+            out = []
+            for k, v in sorted(rows.items()):
+                if k.startswith("__"):
+                    continue
+                resolved = smb.resolve_instance(k)
+                out.append({
+                    "user": k,
+                    "enabled": bool((v or {}).get("enabled")),
+                    "password_set_at": (v or {}).get("password_set_at"),
+                    "home_host": resolved.home,
+                    "workspace_host": resolved.workspace,
+                    "instance_status": resolved.status,
+                    "paths_ok": resolved.ok,
+                })
             return self._send(200, {"users": out})
         return self._send(404, {"error": "not found"})
 
