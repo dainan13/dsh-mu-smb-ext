@@ -1,6 +1,6 @@
 {
   "name": "smb",
-  "version": "0.1.42",
+  "version": "0.1.43",
   "summary": "SMB 共享（系统级服务，扩展自带管理）",
   "description": "把每个平台用户的实例工作区以 SMB 共享出去。samba 由本扩展的 apk 安装到系统层，smbd 由本扩展的 openrc 单元守护；平台只提供站点入口与观测，不参与账号/配置管理。",
   "service": {
